@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="ar">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>ASCII Eye & Beating Heart</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { width: 100%; height: 100%; background: #000; overflow: hidden; }
+  #host { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; touch-action: none; cursor: pointer; overflow: hidden; }
+  canvas { display: block; flex: none; touch-action: none; }
+  #uploadBtn {
+    position: fixed; bottom: max(16px, env(safe-area-inset-bottom)); right: 16px;
+    min-height: 44px; padding: 10px 16px;
+    background: rgba(255, 255, 255, 0.12); color: rgba(255, 220, 228, 0.95);
+    border: 1px solid rgba(255, 160, 180, 0.35); border-radius: 22px;
+    font-family: system-ui, sans-serif; font-size: 14px; cursor: pointer;
+    backdrop-filter: blur(4px); z-index: 10;
+  }
+</style>
+</head>
+<body>
+<div id="host"><canvas id="c"></canvas></div>
+<input type="file" id="imgInput" accept="image/*" style="display: none;">
+<button id="uploadBtn">📷 اختر صورتك</button>
+<script>
+function startScene(host, canvas, input, btn) {
+
+    const ctx = canvas.getContext("2d");
+    const imgInput = input;
+    const uploadBtn = btn;
+
+    // The scene is designed on a 170 x 96 grid (LC x LR). On screen it is scaled by S to fit any size.
+    const LC = 170, LR = 96;
+    const ASP = 7.2 / 11.5;          // width / height of one character cell
+    let COLS = 170, ROWS = 96, CHAR_W = 7.2, CHAR_H = 11.5, S = 1, S_HEART = 1, dpr = 1;
+    let portrait = false;
+
+    const RAMP = "@$B%8&WM#*oahkbdpqwmZO0QLCJUYXzcvunxrjft/\\|()1{}[]?-_+~<>i!lI;:,\"^`'. ";
+
+    const irisFibers = new Float32Array(720);
+    for (let i = 0; i < 720; i++) {
+      irisFibers[i] =
+        Math.sin(i * 0.35) * 0.4 +
+        Math.sin(i * 1.15 + 1.3) * 0.35 +
+        Math.cos(i * 2.7) * 0.25;
+    }
+
+    // نجوم صغيرة في الخلفية تتلألأ مع وضع القلب والصورة
+    let stars = [];
+    function makeStars() {
+      stars = Array.from({ length: 46 }, (_, idx) => ({
+        x: ((idx * 37 + 19) % (COLS - 10)) + 5,
+        y: ((idx * 23 + 11) % (ROWS - 8)) + 4,
+        phase: idx * 0.9,
+        speed: 2.2 + (idx % 5) * 0.65
+      }));
+    }
+
+    let lookX = 0, lookY = 0;
+    let targetX = 0, targetY = 0;
+    let blink = 0;
+    let blinking = false;
+    let blinkDir = 1;
+    let mouseTimer = null;
+    let mouseActive = false;
+
+    // 0 = عين | 1 = قلب ينبض | 2 = صورة الشخص العزيز
+    let mode = 0;
+    let wEye = 1, wHeart = 0, wPhoto = 0;
+    let morphDir = 1;
+    let transitionWave = 0;
+    let transitionEnergy = 0;
+    const clickHearts = [];
+    const vortexSparks = [];
+
+    // توليد شبكة بورتريه فني يحاكي الصورة المرفقة (الوجه، الحجاب الأسود، باقة الورد الأحمر، والفراشتان)
+    let photoGrid = null;
+    let userImg = null;
+    let artCanvas = null;
+
+    // Turn any picture or canvas into one colour per character cell (cover-fit: fills the screen)
+    function fillPhotoGrid(src, srcW, srcH, srcAspect, focusY, focusX) {
+      const off = document.createElement("canvas");
+      off.width = COLS;
+      off.height = ROWS;
+      const octx = off.getContext("2d");
+      octx.fillStyle = "#000";
+      octx.fillRect(0, 0, COLS, ROWS);
+
+      const targetAspect = (COLS * CHAR_W) / (ROWS * CHAR_H);
+      let sx = 0, sy = 0, sw = srcW, sh = srcH;
+      if (focusX === undefined) focusX = 0.5;
+      if (srcAspect > targetAspect) {
+        sw = srcH * targetAspect;
+        sx = (srcW - sw) * focusX;
+      } else {
+        sh = srcW / targetAspect;
+        sy = (srcH - sh) * focusY;
+      }
+      octx.drawImage(src, sx, sy, sw, sh, 0, 0, COLS, ROWS);
+      const imgData = octx.getImageData(0, 0, COLS, ROWS).data;
+      const grid = new Array(COLS * ROWS);
+      for (let y = 0; y < ROWS; y++) {
+        for (let x = 0; x < COLS; x++) {
+          const i = (y * COLS + x) * 4;
+          const r = imgData[i], g = imgData[i + 1], b = imgData[i + 2];
+          const rawLum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          const lum = Math.max(0.14, Math.min(0.98, Math.pow(rawLum, 0.88)));
+          grid[y * COLS + x] = {
+            r: Math.min(255, Math.round(r * 1.08)),
+            g: Math.min(255, Math.round(g * 1.08)),
+            b: Math.min(255, Math.round(b * 1.08)),
+            lum
+          };
+        }
+      }
+      photoGrid = grid;
+    }
+
+    function loadRealImageToGrid(img) {
+      userImg = img;
+      fillPhotoGrid(img, img.width, img.height, img.width / img.height, 0.25);
+    }
+
+    function rebuildPhoto() {
+      if (userImg) loadRealImageToGrid(userImg);
+      else {
+        if (!artCanvas) artCanvas = buildPortraitArt();
+        fillPhotoGrid(artCanvas, LC, LR, (LC * 7.2) / (LR * 11.5), 0.3, 0.70);
+      }
+    }
+
+    uploadBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      imgInput.click();
+    });
+
+    imgInput.addEventListener("change", (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const img = new Image();
+        img.onload = () => {
+          loadRealImageToGrid(img);
+          mode = 2;
+          morphDir = 1;
+          transitionWave = 0.01;
+          transitionEnergy = 1.0;
+          spawnHearts(COLS * 0.5, ROWS * 0.5);
+          spawnVortexSparks(COLS * 0.5, ROWS * 0.52, 1);
+        };
+        img.src = ev.target.result;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    function buildPortraitArt() {
+      const off = document.createElement("canvas");
+      off.width = LC;
+      off.height = LR;
+      const octx = off.getContext("2d");
+
+      // خلفية دافئة ناعمة
+      const bgGrad = octx.createLinearGradient(0, 0, LC, LR);
+      bgGrad.addColorStop(0, "#241216");
+      bgGrad.addColorStop(0.6, "#3a1c22");
+      bgGrad.addColorStop(1, "#4d272c");
+      octx.fillStyle = bgGrad;
+      octx.fillRect(0, 0, LC, LR);
+
+      // قلوب خفيفة في الخلفية اليمنى
+      octx.strokeStyle = "rgba(255, 200, 205, 0.35)";
+      octx.lineWidth = 1.2;
+      octx.beginPath();
+      octx.arc(133, 18, 5, 0, Math.PI * 2);
+      octx.stroke();
+
+      // الحجاب الأسود والكتف
+      octx.fillStyle = "#171416";
+      octx.beginPath();
+      octx.ellipse(98, 26, 24, 32, -0.05, 0, Math.PI * 2);
+      octx.fill();
+
+      octx.beginPath();
+      octx.moveTo(74, 48);
+      octx.quadraticCurveTo(125, 42, 168, 65);
+      octx.lineTo(168, 92);
+      octx.lineTo(68, 92);
+      octx.closePath();
+      octx.fill();
+
+      // الوجه ببشرة دافئة مضيئة
+      const faceGrad = octx.createRadialGradient(101, 22, 3, 100, 24, 22);
+      faceGrad.addColorStop(0, "#ffe0d2");
+      faceGrad.addColorStop(0.65, "#f2bfa9");
+      faceGrad.addColorStop(1, "#cf917c");
+      octx.fillStyle = faceGrad;
+      octx.beginPath();
+      octx.ellipse(101, 22, 16.5, 22.5, 0.08, 0, Math.PI * 2);
+      octx.fill();
+
+      // الحواجب
+      octx.strokeStyle = "#2b1e1a";
+      octx.lineWidth = 1.6;
+      octx.beginPath();
+      octx.moveTo(91, 11.5);
+      octx.quadraticCurveTo(96, 10, 100, 11.5);
+      octx.moveTo(106, 12);
+      octx.quadraticCurveTo(111, 11, 115, 12.8);
+      octx.stroke();
+
+      // العيون الرمادية الخضراء المميزة
+      const drawPortraitEye = (ex, ey) => {
+        octx.fillStyle = "#f7f7f5";
+        octx.beginPath();
+        octx.ellipse(ex, ey, 3.3, 1.8, 0, 0, Math.PI * 2);
+        octx.fill();
+
+        octx.fillStyle = "#7a948a";
+        octx.beginPath();
+        octx.arc(ex, ey, 1.65, 0, Math.PI * 2);
+        octx.fill();
+
+        octx.fillStyle = "#141817";
+        octx.beginPath();
+        octx.arc(ex, ey, 0.75, 0, Math.PI * 2);
+        octx.fill();
+
+        octx.fillStyle = "#ffffff";
+        octx.fillRect(ex - 0.8, ey - 0.8, 0.7, 0.7);
+      };
+      drawPortraitEye(96, 15.2);
+      drawPortraitEye(110, 16.2);
+
+      // الأنف والشفاه الوردية المبتسمة
+      octx.strokeStyle = "#c98572";
+      octx.lineWidth = 1.1;
+      octx.beginPath();
+      octx.moveTo(103.5, 16);
+      octx.lineTo(102, 24.5);
+      octx.quadraticCurveTo(104, 26, 106, 25);
+      octx.stroke();
+
+      octx.fillStyle = "#e3737a";
+      octx.beginPath();
+      octx.ellipse(102.5, 31.5, 5.2, 2.3, 0.06, 0, Math.PI * 2);
+      octx.fill();
+
+      // خصلات الشعر المنسدلة
+      octx.strokeStyle = "#221614";
+      octx.lineWidth = 1.1;
+      octx.beginPath();
+      octx.moveTo(91, 4);
+      octx.quadraticCurveTo(88, 24, 92, 42);
+      octx.stroke();
+
+      // ورق تغليف الباقة الأبيض
+      octx.fillStyle = "#dde3e8";
+      octx.beginPath();
+      octx.moveTo(8, 72);
+      octx.lineTo(35, 55);
+      octx.lineTo(62, 58);
+      octx.lineTo(82, 46);
+      octx.lineTo(118, 52);
+      octx.lineTo(148, 66);
+      octx.lineTo(164, 94);
+      octx.lineTo(6, 94);
+      octx.closePath();
+      octx.fill();
+
+      // باقة الورد الأحمر الكثيفة في الأسفل
+      const roses = [
+        [32, 82, 14], [52, 76, 15], [75, 73, 16], [98, 77, 15],
+        [120, 83, 14], [42, 90, 15], [66, 88, 16], [90, 90, 16], [112, 91, 14]
+      ];
+      for (const [rx, ry, rad] of roses) {
+        const rGrad = octx.createRadialGradient(rx - 2, ry - 2, 1, rx, ry, rad);
+        rGrad.addColorStop(0, "#ff2a4b");
+        rGrad.addColorStop(0.65, "#d90b2c");
+        rGrad.addColorStop(1, "#7a0416");
+        octx.fillStyle = rGrad;
+        octx.beginPath();
+        octx.arc(rx, ry, rad, 0, Math.PI * 2);
+        octx.fill();
+      }
+
+      // الفراشتان الذهبية والحمراء فوق الباقة
+      const drawButterfly = (bx, by, mainCol, edgeCol) => {
+        octx.fillStyle = mainCol;
+        octx.strokeStyle = edgeCol;
+        octx.lineWidth = 1.2;
+        octx.beginPath();
+        octx.ellipse(bx - 5, by - 4, 6.5, 4, -0.5, 0, Math.PI * 2);
+        octx.ellipse(bx + 6, by + 1, 6.5, 3.5, 0.25, 0, Math.PI * 2);
+        octx.fill();
+        octx.stroke();
+      };
+      drawButterfly(57, 56, "#e84a3c", "#f5d08a");
+      drawButterfly(91, 55, "#d99b52", "#fff2d6");
+
+      return off;
+    }
+
+
+    // توليد قلوب صغيرة تتطاير عند مكان النقرة
+    function spawnHearts(colX, rowY) {
+      const heartChars = ["♥", "♡", "♥", "<3"];
+      for (let i = 0; i < 16; i++) {
+        const ang = (Math.PI * 2 * i) / 16 + (Math.random() - 0.5) * 0.35;
+        const spd = 0.22 + Math.random() * 0.55;
+        clickHearts.push({
+          x: colX,
+          y: rowY,
+          vx: Math.cos(ang) * spd * 1.45,
+          vy: Math.sin(ang) * spd * 0.85 - 0.25,
+          life: 0,
+          maxLife: 45 + Math.floor(Math.random() * 25),
+          ch: heartChars[Math.floor(Math.random() * heartChars.length)],
+          hueShift: Math.random() * 40
+        });
+      }
+    }
+
+    // توليد شرارات دوامية تدور حول المركز أثناء التحول
+    function spawnVortexSparks(cx, cy, dir) {
+      const sparkChars = ["*", "+", "·", "✦", "~"];
+      for (let i = 0; i < 36; i++) {
+        const baseAngle = (Math.PI * 2 * i) / 36;
+        const startRadius = 6 + Math.random() * 24;
+        vortexSparks.push({
+          angle: baseAngle,
+          radius: startRadius,
+          radialVel: (Math.random() - 0.45) * 0.35,
+          angularVel: (0.045 + Math.random() * 0.04) * dir,
+          cx: cx,
+          cy: cy,
+          life: 0,
+          maxLife: 38 + Math.floor(Math.random() * 18),
+          ch: sparkChars[i % sparkChars.length]
+        });
+      }
+    }
+
+    // A short tap (finger or mouse) changes the scene. Moving the finger only moves the pupil.
+    let downX = 0, downY = 0, downT = 0, downId = -1;
+    function changeScene(clientX, clientY) {
+      // eye -> heart -> picture -> eye
+      mode = (mode + 1) % 3;
+      morphDir = mode === 0 ? -1 : 1;
+      transitionWave = 0.01;
+      transitionEnergy = 1.0;
+      const rect = canvas.getBoundingClientRect();
+      const px = (clientX - rect.left) / rect.width * COLS;
+      const py = (clientY - rect.top) / rect.height * ROWS;
+      spawnHearts(px, py);
+      spawnVortexSparks(COLS * 0.5, ROWS * 0.52, morphDir);
+    }
+    canvas.addEventListener("pointerdown", (e) => {
+      downX = e.clientX; downY = e.clientY; downT = performance.now(); downId = e.pointerId;
+      pointAt(e.clientX, e.clientY);
+    });
+    canvas.addEventListener("pointerup", (e) => {
+      if (e.pointerId !== downId) return;
+      downId = -1;
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) < 14 && performance.now() - downT < 500) changeScene(e.clientX, e.clientY);
+    });
+    canvas.addEventListener("pointercancel", () => { downId = -1; });
+
+    // The pupil glances around by itself AND follows the pointer, both together
+    let ptrX = 0, ptrY = 0, rndX = 0, rndY = 0;
+    setInterval(() => {
+      const spots = [
+        [0, 0], [-14, 0], [14, 0], [-10, -4], [11, 3], [0, -5], [6, 0], [-6, 2], [0, 0]
+      ];
+      const s = spots[Math.floor(Math.random() * spots.length)];
+      rndX = s[0];
+      rndY = s[1];
+    }, 1700);
+
+    // حركة الرمش التلقائية للعين
+    setInterval(() => {
+      if (!blinking && wEye > 0.8) {
+        blinking = true;
+        blinkDir = 1;
+      }
+    }, 3500);
+
+    // Follow the mouse or finger
+    function pointAt(clientX, clientY) {
+      mouseActive = true;
+      clearTimeout(mouseTimer);
+      const rect = canvas.getBoundingClientRect();
+      const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = ((clientY - rect.top) / rect.height) * 2 - 1;
+      ptrX = Math.max(-1, Math.min(1, nx)) * 16;
+      ptrY = Math.max(-1, Math.min(1, ny)) * 6;
+      mouseTimer = setTimeout(() => { mouseActive = false; }, 2200);
+    }
+    canvas.addEventListener("pointermove", (e) => pointAt(e.clientX, e.clientY));
+
+    // حساب ألوان وإضاءة العين
+    function evalEye(x, y, cx, cy, halfW, openScale) {
+      const nx = (x - cx) / halfW;
+      const absNx = Math.abs(nx);
+      if (absNx > 1.07) return null;
+
+      const almond = Math.pow(Math.max(0, 1 - Math.pow(Math.min(absNx, 1), 2.05)), 0.72);
+      const maxOpenY = 23.5 * almond * openScale;
+      const upperY = cy - maxOpenY;
+      const lowerY = cy + maxOpenY * 0.95;
+
+      let r = 0, g = 0, b = 0, lum = 0;
+
+      if (y < upperY && y >= upperY - 9.5 && absNx < 1.02) {
+        const distLid = upperY - y;
+        if (distLid < 3.6 && absNx < 0.98) {
+          const skinShade = 1 - distLid / 4.2;
+          r = Math.round(165 * skinShade + 30);
+          g = Math.round(108 * skinShade + 18);
+          b = Math.round(88 * skinShade + 15);
+          lum = 0.45 * skinShade;
+        }
+        const curveShift = Math.pow(distLid, 1.35) * (nx * 0.55);
+        const lash1 = Math.sin((x + curveShift) * 1.45 + Math.sin(y * 0.5) * 1.6);
+        const lash2 = Math.cos((x - curveShift * 0.7) * 2.1 + y * 0.35);
+        const lashLen = 5.5 + 3.8 * Math.cos(nx * 1.3);
+
+        if (distLid < lashLen && (lash1 > 0.38 || lash2 > 0.52)) {
+          r = 48; g = 28; b = 20;
+          lum = 0.85;
+        }
+      } else if (y > lowerY && y <= lowerY + 7.2 && absNx < 0.98) {
+        const distLid = y - lowerY;
+        if (distLid < 3.0) {
+          const rim = 1 - distLid / 3.2;
+          r = Math.round(185 * rim + 25);
+          g = Math.round(115 * rim + 15);
+          b = Math.round(98 * rim + 15);
+          lum = 0.5 * rim;
+        }
+        const curveShift = Math.pow(distLid, 1.25) * (nx * 0.4);
+        const lash = Math.sin((x + curveShift) * 1.65);
+        const lashLen = 4.2 + 2.4 * Math.cos(nx * 1.2);
+        if (distLid < lashLen && lash > 0.42) {
+          r = 45; g = 24; b = 18;
+          lum = 0.82;
+        }
+      } else if (y >= upperY && y <= lowerY && absNx <= 1.0) {
+        const ix = (x - (cx + lookX)) * ASP;
+        const iy = y - (cy + lookY);
+        const dist = Math.sqrt(ix * ix + iy * iy);
+        const irisR = 14.8;
+        const pupilR = 5.3;
+
+        const g1 = Math.hypot(ix + 5.2, iy + 4.3) < 2.65 || Math.hypot(ix + 4.1, iy + 5.6) < 1.8;
+        const g2 = Math.hypot(ix - 5.1, iy - 4.7) < 1.25;
+
+        if (g1 || g2) {
+          r = 255; g = 255; b = 255;
+          lum = 0.98;
+        } else if (dist < pupilR) {
+          r = 12; g = 10; b = 8;
+          lum = 0.15;
+        } else if (dist < irisR) {
+          const t = (dist - pupilR) / (irisR - pupilR);
+          let angle = Math.atan2(iy, ix);
+          if (angle < 0) angle += Math.PI * 2;
+          const idx = Math.floor((angle / (Math.PI * 2)) * 720) % 720;
+          const fiber = irisFibers[idx];
+          const ring = Math.sin(t * 18 + fiber * 2.5) * 0.15;
+
+          const edgeDark = Math.pow(t, 2.4);
+          const intensity = Math.max(0.15, Math.min(1, 0.88 + fiber * 0.28 + ring - edgeDark * 0.72));
+
+          r = Math.round(235 * intensity);
+          g = Math.round(148 * Math.pow(intensity, 1.15));
+          b = Math.round(18 * Math.pow(intensity, 1.6));
+          lum = 0.35 + intensity * 0.6;
+        } else {
+          if (nx < -0.84) {
+            const corner = Math.min(1, (-nx - 0.84) / 0.16);
+            r = Math.round(210 - corner * 35);
+            g = Math.round(125 - corner * 45);
+            b = Math.round(120 - corner * 45);
+            lum = 0.65;
+          } else {
+            const lidShadow = Math.max(0.58, Math.min(1, (y - upperY) / 7.5));
+            const base = Math.round(228 * lidShadow);
+            r = base;
+            g = Math.round(base * 0.97);
+            b = Math.round(base * 0.98);
+            lum = 0.55 * lidShadow;
+
+            const v1 = Math.sin(x * 0.28 + Math.sin(y * 0.55) * 2.4);
+            const v2 = Math.cos(y * 0.65 + Math.cos(x * 0.22) * 2.1);
+            if (absNx > 0.42 && v1 > 0.93 && v2 > 0.2) {
+              r = Math.round(215 * lidShadow);
+              g = Math.round(62 * lidShadow);
+              b = Math.round(55 * lidShadow);
+              lum = 0.75;
+            }
+          }
+        }
+      }
+
+      if (lum <= 0.04) return null;
+      return { r, g, b, lum };
+    }
+
+    // حساب ألوان ونبض القلب
+    function evalHeart(x, y, cx, cy, timeSec) {
+      const cycle = (timeSec * 1.15) % 1;
+      const lub = Math.exp(-Math.pow((cycle - 0.12) / 0.055, 2));
+      const dub = Math.exp(-Math.pow((cycle - 0.30) / 0.065, 2)) * 0.65;
+      const pulse = lub + dub;
+      const beat = 1 + pulse * 0.12;
+
+      const sx = ((x - cx) / 26) / beat;
+      const sy = -((y - (cy + 2)) / 18) / beat;
+
+      const a = sx * sx + sy * sy - 1;
+      const f = a * a * a - sx * sx * sy * sy * sy;
+
+      if (f > 0) return null;
+
+      const depth = Math.min(1, Math.abs(f) * 0.75);
+      const r = Math.min(255, Math.round(185 + depth * 60 + pulse * 25));
+      const g = Math.min(255, Math.round(22 + depth * 45 + pulse * 18));
+      const b = Math.min(255, Math.round(48 + depth * 62 + pulse * 22));
+      const lum = Math.min(0.96, 0.45 + depth * 0.42 + pulse * 0.12);
+
+      return { r, g, b, lum };
+    }
+
+    // رسم النجوم المتلألئة في الخلفية عند ظهور القلب أو الصورة
+    function drawStars(timeSec) {
+      const starWeight = Math.max(wHeart, wPhoto * 0.75);
+      if (starWeight < 0.15) return;
+      const baseAlpha = Math.min(1, (starWeight - 0.15) / 0.85);
+
+      for (const st of stars) {
+        const twinkle = 0.5 + 0.5 * Math.sin(timeSec * st.speed + st.phase);
+        const alpha = baseAlpha * (0.2 + twinkle * 0.8);
+        const ch = twinkle > 0.78 ? "+" : (twinkle > 0.45 ? "*" : ".");
+        ctx.fillStyle = `rgba(255, 255, 255, ${alpha.toFixed(2)})`;
+        ctx.fillText(ch, st.x * CHAR_W, st.y * CHAR_H);
+      }
+    }
+
+    // رسم الشرارات الدوامية أثناء التحول
+    function drawVortexSparks() {
+      for (let i = vortexSparks.length - 1; i >= 0; i--) {
+        const sp = vortexSparks[i];
+        sp.life++;
+        sp.angle += sp.angularVel;
+        sp.radius += sp.radialVel;
+
+        if (sp.life >= sp.maxLife || sp.radius < 1) {
+          vortexSparks.splice(i, 1);
+          continue;
+        }
+
+        const progress = sp.life / sp.maxLife;
+        const alpha = Math.sin(progress * Math.PI) * 0.9;
+        const px = sp.cx + Math.cos(sp.angle) * sp.radius * (CHAR_H / CHAR_W);
+        const py = sp.cy + Math.sin(sp.angle) * sp.radius;
+
+        const r = Math.round(255);
+        const g = Math.round(180 * (1 - progress) + 60 * progress);
+        const b = Math.round(70 * (1 - progress) + 140 * progress);
+
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(2)})`;
+        ctx.fillText(sp.ch, px * CHAR_W, py * CHAR_H);
+      }
+    }
+
+    // رسم القلوب المتطايرة من مكان النقرة
+    function drawClickHearts() {
+      for (let i = clickHearts.length - 1; i >= 0; i--) {
+        const h = clickHearts[i];
+        h.life++;
+        h.x += h.vx;
+        h.y += h.vy;
+        h.vy -= 0.008;
+        h.vx *= 0.985;
+
+        const alpha = Math.max(0, 1 - h.life / h.maxLife);
+        if (h.life >= h.maxLife) {
+          clickHearts.splice(i, 1);
+          continue;
+        }
+        const gVal = Math.round(45 + h.hueShift);
+        const bVal = Math.round(85 + h.hueShift * 1.4);
+        ctx.fillStyle = `rgba(255, ${gVal}, ${bVal}, ${alpha.toFixed(2)})`;
+        ctx.fillText(h.ch, h.x * CHAR_W, h.y * CHAR_H);
+      }
+    }
+
+    // قراءة نقطة من صورة الشخص العزيز مع حركة تنفس ناعمة
+    function evalPhoto(x, y, cx, cy, timeSec) {
+      if (!photoGrid) return null;
+      const breathe = 1 + Math.sin(timeSec * 2.2) * 0.012;
+      const sx = Math.round(cx + (x - cx) / breathe);
+      const sy = Math.round(cy + (y - cy) / breathe);
+      if (sx < 0 || sx >= COLS || sy < 0 || sy >= ROWS) return null;
+      return photoGrid[sy * COLS + sx];
+    }
+
+    function drawFrame(now) {
+      const timeSec = now * 0.001;
+
+      // تحديث أوزان التحول بسلاسة بين الحالات الثلاث (العين، القلب، الصورة)
+      const tEye = mode === 0 ? 1 : 0;
+      const tHeart = mode === 1 ? 1 : 0;
+      const tPhoto = mode === 2 ? 1 : 0;
+
+      wEye += (tEye - wEye) * 0.085;
+      wHeart += (tHeart - wHeart) * 0.085;
+      wPhoto += (tPhoto - wPhoto) * 0.085;
+
+      // شدة الانتقال اللحظية تبلغ ذروتها في منتصف التحول بين أي حالتين
+      const maxWeight = Math.max(wEye, wHeart, wPhoto);
+      const midCurve = Math.sin(Math.min(1, (1 - maxWeight) * 2) * Math.PI);
+      transitionEnergy = midCurve;
+
+      if (transitionWave > 0) {
+        transitionWave += 0.032;
+        if (transitionWave > 1.35) transitionWave = 0;
+      }
+
+      targetX = (mouseActive ? ptrX : 0) + rndX * (mouseActive ? 0.35 : 1);
+      targetY = (mouseActive ? ptrY : 0) + rndY * (mouseActive ? 0.35 : 1);
+      lookX += (targetX - lookX) * 0.12;
+      lookY += (targetY - lookY) * 0.12;
+
+      if (blinking) {
+        blink += 0.17 * blinkDir;
+        if (blink >= 1) { blink = 1; blinkDir = -1; }
+        else if (blink <= 0) { blink = 0; blinking = false; }
+      }
+
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, COLS * CHAR_W, ROWS * CHAR_H);
+
+      const cx = COLS * 0.5;
+      const cy = ROWS * 0.5;
+      const halfW = LC * 0.43;   // eye size on the design grid
+      const openScale = 1 - blink * 0.93;
+
+      // نصف قطر حلقة موجة الطاقة المتوسعة
+      const waveRadius = transitionWave * 52;
+      const waveActive = transitionWave > 0 && transitionWave < 1.25;
+
+      for (let y = 0; y < ROWS; y++) {
+        for (let x = 0; x < COLS; x++) {
+          const dx = (x - cx) * (CHAR_W / CHAR_H);
+          const dy = y - cy;
+          const distCenter = Math.hypot(dx, dy);
+
+          // 1) إزاحة دوامية مغناطيسية للأحرف أثناء التحول
+          let sampleX = x;
+          let sampleY = y;
+          if (midCurve > 0.02) {
+            const angle = Math.atan2(dy, dx);
+            const swirlStrength = midCurve * 6.5 * Math.exp(-distCenter * 0.022);
+            const radialScatter = midCurve * 2.8 * Math.sin(distCenter * 0.35 - timeSec * 8);
+            const twistAngle = angle + swirlStrength * 0.14 * morphDir;
+
+            const newDx = Math.cos(twistAngle) * (distCenter + radialScatter);
+            const newDy = Math.sin(twistAngle) * (distCenter + radialScatter);
+            sampleX = cx + newDx * (CHAR_H / CHAR_W);
+            sampleY = cy + newDy;
+          }
+
+          const ex = (sampleX - cx) / S + LC / 2, ey = (sampleY - cy) / S + LR * 0.52;          // eye: design-grid coordinates
+          const hx = (sampleX - cx) / S_HEART + LC / 2, hy = (sampleY - cy) / S_HEART + LR * 0.52; // heart
+          const eyePx = wEye > 0.01 ? evalEye(ex, ey, LC / 2, LR * 0.52, halfW, openScale) : null;
+          const heartPx = wHeart > 0.01 ? evalHeart(hx, hy, LC / 2, LR * 0.52, timeSec) : null;
+          const photoPx = wPhoto > 0.01 ? evalPhoto(sampleX, sampleY, cx, cy, timeSec) : null;
+
+          // 2) حساب تأثير حلقة موجة الطاقة المتوسعة
+          let waveGlow = 0;
+          if (waveActive) {
+            const ringDiff = Math.abs(distCenter - waveRadius);
+            if (ringDiff < 3.2) {
+              const fade = Math.max(0, 1 - transitionWave / 1.25);
+              waveGlow = (1 - ringDiff / 3.2) * fade * 0.85;
+            }
+          }
+
+          if (!eyePx && !heartPx && !photoPx && waveGlow <= 0.05) continue;
+
+          let r = (eyePx ? eyePx.r * wEye : 0) + (heartPx ? heartPx.r * wHeart : 0) + (photoPx ? photoPx.r * wPhoto : 0);
+          let g = (eyePx ? eyePx.g * wEye : 0) + (heartPx ? heartPx.g * wHeart : 0) + (photoPx ? photoPx.g * wPhoto : 0);
+          let b = (eyePx ? eyePx.b * wEye : 0) + (heartPx ? heartPx.b * wHeart : 0) + (photoPx ? photoPx.b * wPhoto : 0);
+          let lum = (eyePx ? eyePx.lum * wEye : 0) + (heartPx ? heartPx.lum * wHeart : 0) + (photoPx ? photoPx.lum * wPhoto : 0);
+
+          // 3) بريق لوني متدرج على حدود التحول وموجة الطاقة
+          const activeCount = (eyePx ? 1 : 0) + (heartPx ? 1 : 0) + (photoPx ? 1 : 0);
+          const edgeShimmer = midCurve * (activeCount === 1 ? 0.75 : 0.25);
+          const totalEnergy = Math.min(1, waveGlow + edgeShimmer);
+
+          if (totalEnergy > 0.03) {
+            const shiftR = 255;
+            const shiftG = 190 * wEye + 65 * wHeart + 145 * wPhoto;
+            const shiftB = 45 * wEye + 130 * wHeart + 195 * wPhoto;
+
+            r = r * (1 - totalEnergy * 0.75) + shiftR * (totalEnergy * 0.85);
+            g = g * (1 - totalEnergy * 0.75) + shiftG * (totalEnergy * 0.85);
+            b = b * (1 - totalEnergy * 0.75) + shiftB * (totalEnergy * 0.85);
+            lum = Math.min(0.98, lum + totalEnergy * 0.55);
+          }
+
+          if (lum <= 0.04) continue;
+
+          // اختيار رمز متوهج خاص أثناء ذروة موجة الطاقة أو استخدام تدرج الكثافة
+          let ch;
+          if (waveGlow > 0.45 && !eyePx && !heartPx && !photoPx) {
+            const waveChars = ["*", "+", "~", "·", "✧"];
+            ch = waveChars[(x + y + Math.floor(timeSec * 20)) % waveChars.length];
+          } else {
+            const charIdx = Math.min(
+              RAMP.length - 2,
+              Math.max(0, Math.floor((1 - lum) * (RAMP.length - 1)))
+            );
+            ch = RAMP[charIdx];
+          }
+
+          ctx.fillStyle = `rgb(${Math.min(255, Math.round(r))},${Math.min(255, Math.round(g))},${Math.min(255, Math.round(b))})`;
+          ctx.fillText(ch, x * CHAR_W, y * CHAR_H);
+        }
+      }
+
+      drawStars(timeSec);
+      drawVortexSparks();
+      drawClickHearts();
+    }
+
+    // Fit the character grid to the screen (phone portrait, phone landscape, desktop)
+    function layout() {
+      const W = Math.max(50, host.clientWidth), H = Math.max(50, host.clientHeight);
+      portrait = H > W;
+      dpr = Math.min(3, window.devicePixelRatio || 1);
+      CHAR_W = Math.max(3.4, Math.min(8, W / (portrait ? 110 : 170)));
+      CHAR_H = CHAR_W * 11.5 / 7.2;
+      COLS = Math.max(40, Math.round(W / CHAR_W));
+      ROWS = Math.max(40, Math.round(H / CHAR_H));
+      S = portrait ? (COLS / LC) * 1.35 : Math.max(COLS / LC, ROWS / LR);
+      S_HEART = portrait ? S * 1.5 : S;
+      canvas.width = Math.round(COLS * CHAR_W * dpr);
+      canvas.height = Math.round(ROWS * CHAR_H * dpr);
+      canvas.style.width = (COLS * CHAR_W) + "px";
+      canvas.style.height = (ROWS * CHAR_H) + "px";
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.font = "bold " + (CHAR_H * 0.96).toFixed(1) + "px 'Courier New', monospace";
+      ctx.textBaseline = "top";
+      makeStars();
+      rebuildPhoto();
+    }
+    layout();
+    let lastW = 0, lastH = 0;
+    setInterval(() => {
+      if (host.clientWidth !== lastW || host.clientHeight !== lastH) {
+        lastW = host.clientWidth; lastH = host.clientHeight;
+        layout();
+      }
+    }, 300);
+    let running = true;
+    function loop(now) {
+      if (!running) return;
+      drawFrame(now);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+    return { frame: drawFrame, stop: () => { running = false; } };
+  }
+startScene(document.getElementById("host"), document.getElementById("c"), document.getElementById("imgInput"), document.getElementById("uploadBtn"));
+</script>
+</body>
+</html>
